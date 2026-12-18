@@ -20,8 +20,16 @@ jobs:
           pip install -r requirements.txt
 
       - name: Build EXE with PyInstaller
+        shell: pwsh
         run: |
-          pyinstaller --noconfirm --onefile --noconsole --name "DesktopPet" main.py
+          $argsList = @("--noconfirm", "--onefile", "--noconsole", "--name", "DesktopPet")
+          $imgs = Get-ChildItem -File | Where-Object { $_.Extension -match "^\.(png|jpg|jpeg|webp)$" }
+          foreach ($f in $imgs) {
+            $argsList += "--add-data"
+            $argsList += "$($f.Name);."
+          }
+          $argsList += "main.py"
+          pyinstaller @argsList
 
       - name: Pack ZIP
         run: |
