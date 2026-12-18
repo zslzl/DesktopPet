@@ -1,0 +1,36 @@
+name: Build Windows DesktopPet EXE
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+
+      - name: Build EXE with PyInstaller
+        run: |
+          pyinstaller --noconfirm --onefile --noconsole --name "DesktopPet" main.py
+
+      - name: Pack ZIP
+        run: |
+          mkdir release_pkg
+          copy dist\DesktopPet.exe release_pkg\
+          Compress-Archive -Path release_pkg\* -DestinationPath DesktopPet_Windows.zip
+
+      - name: Upload ZIP Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DesktopPet-Windows-Zip
+          path: DesktopPet_Windows.zip
