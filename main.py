@@ -1,23 +1,41 @@
 import sys
 import math
+import random
 import ctypes
 from PySide6.QtCore import Qt, QTimer, QPoint, QPointF, QRectF
 from PySide6.QtGui import (
     QPainter, QColor, QBrush, QPen, QPainterPath,
-    QLinearGradient, QRadialGradient, QCursor, QFont, QIcon, QPixmap
+    QLinearGradient, QRadialGradient, QCursor, QFont,
+    QIcon, QPixmap, QPolygonF
 )
 from PySide6.QtWidgets import QApplication, QWidget, QMenu, QSystemTrayIcon
 
-# Windows 全局按键状态检测（无需额外依赖）
 user32 = ctypes.windll.user32
-VK_CODES = list(range(0x30, 0x5A)) + [0x20, 0x0D, 0x08, 0x09, 0xBA, 0xBC, 0xBE, 0xBF]
+VK_CODES = (
+    list(range(0x30, 0x5A)) +
+    [0x20, 0x0D, 0x08, 0x09, 0xBA, 0xBC, 0xBE, 0xBF, 0x10, 0x11, 0x12]
+)
+
+OUTLINE = QColor("#222327")
+
+
+def quad_point(tl: QPointF, tr: QPointF, br: QPointF, bl: QPointF, u: float, v: float) -> QPointF:
+    tx = tl.x() + (tr.x() - tl.x()) * u
+    ty = tl.y() + (tr.y() - tl.y()) * u
+    bx = bl.x() + (br.x() - bl.x()) * u
+    by = bl.y() + (br.y() - bl.y()) * u
+    return QPointF(tx + (bx - tx) * v, ty + (by - ty) * v)
+
 
 class DesktopPet(QWidget):
     def __init__(self):
         super().__init__()
-        self.skin = 0  # 0:灰白英短 1:橘虎斑 2:黑白边牧 3:灰白布偶
+        self.skin = 0  # 0:英短 1:橘虎斑 2:边牧 3:布偶
         self.scale_factor = 1.0
         self.follow_mouse = False
+
+        self.base_w = 420
+        self.base_h = 300
 
         self.setWindowFlags(
             Qt.FramelessWindowHint |
@@ -25,497 +43,790 @@ class DesktopPet(QWidget):
             Qt.Tool
         )
         self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.resize(int(self.base_w * self.scale_factor), int(self.base_h * self.scale_factor))
 
-        self.base_size = 260
-        self.resize(int(self.base_size * self.scale_factor), int(self.base_size * self.scale_factor))
-        self.move(200, 200)
+        screen = QApplication.primaryScreen().availableGeometry()
+        self.move(screen.right() - self.width() - 30, screen.bottom() - self.height() - 30)
 
         self.t = 0.0
         self.typing_energy = 0.0
         self.mouse_energy = 0.0
+        self.mouse_click_energy = 0.0
         self.is_dragged = False
         self.drag_offset = QPoint()
-        self.last_mouse_pos = QCursor.pos()
-        self.look_dir = QPointF(0, 0)
-        self.walk_offset = 0.0
+        self.last_cursor = QCursor.pos()
+        self.look_dir = QPointF(0.0, 0.0)
+        self.mouse_pad_offset = QPointF(0.0, 0.0)
 
-        # 系统托盘
+        # 键盘按键状态
+        self.rows = [
+            ["`", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "="],
+            ["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P", "[", "]"],
+            ["A", "S", "D", "F", "G", "H", "J", "K", "L", ";", "'"],
+            ["Z", "X", "C", "V", "B", "N", "M", ",", ".", "/"],
+            ["Ctrl", "Alt", "SPACE", "Alt", "Fn"]
+        ]
+        self.active_key = (1, 4)
+        self.prev_any_key = False
+        self.key_press_anim = 0.0
+
+        # 托盘
         self.tray = QSystemTrayIcon(self)
         pix = QPixmap(64, 64)
         pix.fill(Qt.transparent)
         p = QPainter(pix)
         p.setRenderHint(QPainter.Antialiasing)
-        p.setBrush(QColor("#8A8D93"))
-        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#80848B"))
+        p.setPen(QPen(OUTLINE, 3))
         p.drawEllipse(8, 8, 48, 48)
         p.end()
         self.tray.setIcon(QIcon(pix))
-        self.tray.setToolTip("萌宠桌面挂件 - 右键切换皮肤")
+        self.tray.setToolTip("桌面萌宠挂件 - 右键切换4套皮肤")
         self.tray.show()
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.update_loop)
-        self.timer.start(30)  # ~33 FPS
+        self.timer.start(16)
 
     def update_loop(self):
-        self.t += 0.08
+        self.t += 0.06
 
-        # 检测键盘打字
-        typing = False
+        # 1. 检测键盘输入
+        any_key = False
         for vk in VK_CODES:
             if user32.GetAsyncKeyState(vk) & 0x8000:
-                typing = True
+                any_key = True
                 break
-        if typing:
-            self.typing_energy = min(1.0, self.typing_energy + 0.35)
+        if any_key:
+            self.typing_energy = min(1.0, self.typing_energy + 0.25)
+            if not self.prev_any_key or random.random() < 0.22:
+                r = random.randint(0, 3)
+                c = random.randint(0, len(self.rows[r]) - 1)
+                self.active_key = (r, c)
+                self.key_press_anim = 1.0
         else:
-            self.typing_energy = max(0.0, self.typing_energy - 0.08)
+            self.typing_energy = max(0.0, self.typing_energy - 0.07)
+        self.prev_any_key = any_key
+        self.key_press_anim = max(0.0, self.key_press_anim - 0.14)
 
-        # 检测鼠标移动与方向
-        cur_pos = QCursor.pos()
-        dx = cur_pos.x() - self.last_mouse_pos.x()
-        dy = cur_pos.y() - self.last_mouse_pos.y()
+        # 2. 检测鼠标左/右键点击
+        l_down = bool(user32.GetAsyncKeyState(0x01) & 0x8000)
+        r_down = bool(user32.GetAsyncKeyState(0x02) & 0x8000)
+        if l_down or r_down:
+            self.mouse_click_energy = min(1.0, self.mouse_click_energy + 0.35)
+        else:
+            self.mouse_click_energy = max(0.0, self.mouse_click_energy - 0.12)
+
+        # 3. 检测鼠标移动与眼神跟随
+        cur = QCursor.pos()
+        dx = cur.x() - self.last_cursor.x()
+        dy = cur.y() - self.last_cursor.y()
         dist = math.hypot(dx, dy)
-        if dist > 1.5:
-            self.mouse_energy = min(1.0, self.mouse_energy + 0.25)
-            # 相对窗口中心计算眼神方向
+        if dist > 1.2:
+            self.mouse_energy = min(1.0, self.mouse_energy + 0.22)
             center = self.frameGeometry().center()
-            vx = cur_pos.x() - center.x()
-            vy = cur_pos.y() - center.y()
-            length = max(1.0, math.hypot(vx, vy))
-            self.look_dir = QPointF(vx / length, vy / length)
+            vx = cur.x() - center.x()
+            vy = cur.y() - center.y()
+            L = max(1.0, math.hypot(vx, vy))
+            self.look_dir = QPointF(vx / L, vy / L)
+
+            # 鼠标在垫子上滑动偏移
+            target_x = max(-26.0, min(26.0, dx * 1.8))
+            target_y = max(-9.0, min(9.0, dy * 1.4))
+            self.mouse_pad_offset.setX(self.mouse_pad_offset.x() * 0.75 + target_x * 0.25)
+            self.mouse_pad_offset.setY(self.mouse_pad_offset.y() * 0.75 + target_y * 0.25)
         else:
             self.mouse_energy = max(0.0, self.mouse_energy - 0.05)
-            self.look_dir = QPointF(
-                self.look_dir.x() * 0.9,
-                self.look_dir.y() * 0.9
-            )
-        self.last_mouse_pos = cur_pos
+            self.look_dir.setX(self.look_dir.x() * 0.9)
+            self.look_dir.setY(self.look_dir.y() * 0.9)
+            self.mouse_pad_offset.setX(self.mouse_pad_offset.x() * 0.88)
+            self.mouse_pad_offset.setY(self.mouse_pad_offset.y() * 0.88)
+        self.last_cursor = cur
 
-        # 可选跟随鼠标模式
         if self.follow_mouse and not self.is_dragged:
             center = self.frameGeometry().center()
-            vx = cur_pos.x() - center.x()
-            vy = cur_pos.y() - center.y()
+            vx = cur.x() - center.x()
+            vy = cur.y() - center.y()
             d = math.hypot(vx, vy)
-            if d > 140:
-                self.move(
-                    self.x() + int(vx / d * 3.2),
-                    self.y() + int(vy / d * 3.2)
-                )
+            if d > 160:
+                self.move(self.x() + int(vx / d * 3.0), self.y() + int(vy / d * 3.0))
 
         self.update()
 
     def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing, True)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+        p.scale(self.width() / self.base_w, self.height() / self.base_h)
 
-        w = self.width()
-        h = self.height()
-        painter.scale(w / 260.0, h / 260.0)
-
-        if self.skin == 0:
-            self.draw_british_shorthair(painter)
-        elif self.skin == 1:
-            self.draw_orange_tabby(painter)
-        elif self.skin == 2:
-            self.draw_border_collie(painter)
-        else:
-            self.draw_ragdoll(painter)
-
-    # ================= 1. 灰白英短（黄色绒球项圈） =================
-    def draw_british_shorthair(self, p: QPainter):
-        breathe = math.sin(self.t * 2.2) * 2.0
-        bounce = math.sin(self.t * 18.0) * 5.0 * self.typing_energy
-        y_off = -abs(bounce)
-        if self.is_dragged:
-            y_off -= 8
-
-        p.save()
-        p.translate(130, 150 + y_off)
-
-        # 尾巴
-        tail_wag = math.sin(self.t * 3.0 + self.typing_energy * 5) * 12
-        p.save()
-        p.translate(55, 25)
-        p.rotate(tail_wag)
-        tail_path = QPainterPath()
-        tail_path.moveTo(0, 0)
-        tail_path.cubicTo(35, -5, 45, 25, 20, 35)
-        p.setPen(QPen(QColor("#7D8086"), 16, Qt.SolidLine, Qt.RoundCap))
-        p.drawPath(tail_path)
-        p.setPen(QPen(QColor("#9A9DA3"), 10, Qt.SolidLine, Qt.RoundCap))
-        p.drawPath(tail_path)
-        p.restore()
-
-        # 身体（灰背白肚圆胖梨形）
-        body_rect = QRectF(-62, -25 + breathe * 0.3, 124, 105 - breathe * 0.3)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#85888F"))
-        p.drawEllipse(body_rect)
-        # 白胸白肚
-        p.setBrush(QColor("#FAF9F6"))
-        p.drawEllipse(QRectF(-44, -12, 88, 88))
-
-        # 前爪（打字时交替敲击）
-        left_paw = math.sin(self.t * 22.0) * 6.0 * self.typing_energy
-        right_paw = -math.sin(self.t * 22.0) * 6.0 * self.typing_energy
-        p.setBrush(QColor("#FAF9F6"))
-        p.drawEllipse(QRectF(-42, 54 + left_paw, 34, 24))
-        p.drawEllipse(QRectF(8, 54 + right_paw, 34, 24))
-        # 爪子灰斑
-        p.setBrush(QColor("#85888F"))
-        p.drawEllipse(QRectF(-40, 60 + left_paw, 16, 12))
-
-        # 项圈 + 黄色绒球
-        p.setPen(QPen(QColor("#9EB2C0"), 6))
-        p.drawArc(QRectF(-38, -18, 76, 32), 200 * 16, 140 * 16)
-        # 黄色绒球
-        ball_grad = QRadialGradient(QPointF(-2, 14), 16)
-        ball_grad.setColorAt(0, QColor("#FFE066"))
-        ball_grad.setColorAt(1, QColor("#F5A623"))
-        p.setPen(Qt.NoPen)
-        p.setBrush(QBrush(ball_grad))
-        p.drawEllipse(QPointF(0, 16), 15, 15)
-        p.setBrush(QColor("#FFF2A6"))
-        p.drawEllipse(QPointF(-4, 12), 4, 4)
-
-        # 头部
-        head_y = -58 + breathe * 0.5
-        p.setBrush(QColor("#85888F"))
-        p.drawEllipse(QRectF(-56, head_y - 42, 112, 92))
-        # 白色八字嘴套/下巴
-        p.setBrush(QColor("#FAF9F6"))
-        p.drawEllipse(QRectF(-36, head_y + 2, 72, 42))
-        # 鼻梁白块
-        p.drawEllipse(QRectF(-14, head_y - 4, 28, 26))
-
-        # 耳朵
-        p.setBrush(QColor("#7D8086"))
-        p.drawPolygon([
-            QPointF(-46, head_y - 24), QPointF(-58, head_y - 58), QPointF(-24, head_y - 38)
-        ])
-        p.drawPolygon([
-            QPointF(46, head_y - 24), QPointF(58, head_y - 58), QPointF(24, head_y - 38)
-        ])
-        # 内耳粉
-        p.setBrush(QColor("#D8A5A8"))
-        p.drawPolygon([
-            QPointF(-45, head_y - 28), QPointF(-52, head_y - 50), QPointF(-30, head_y - 36)
-        ])
-        p.drawPolygon([
-            QPointF(45, head_y - 28), QPointF(52, head_y - 50), QPointF(30, head_y - 36)
-        ])
-
-        # 大铜黄眼睛
-        blink = (math.sin(self.t * 1.7) > 0.96)
-        eye_y = head_y - 8
-        for ex in (-22, 22):
-            if blink:
-                p.setPen(QPen(QColor("#3A3A3A"), 3))
-                p.drawLine(QPointF(ex - 12, eye_y), QPointF(ex + 12, eye_y))
-            else:
-                p.setPen(QPen(QColor("#4A4A4A"), 3))
-                p.setBrush(QColor("#F2C138"))
-                p.drawEllipse(QPointF(ex, eye_y), 14, 15)
-                # 瞳孔随鼠标看
-                px = ex + self.look_dir.x() * 4
-                py = eye_y + self.look_dir.y() * 4
-                p.setPen(Qt.NoPen)
-                p.setBrush(QColor("#1E1E1E"))
-                p.drawEllipse(QPointF(px, py), 7.5, 8.5)
-                p.setBrush(QColor("#FFFFFF"))
-                p.drawEllipse(QPointF(px - 3, py - 3), 2.5, 2.5)
-
-        # 粉鼻子 & 嘴
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#D98A94"))
-        p.drawPolygon([
-            QPointF(-6, head_y + 12), QPointF(6, head_y + 12), QPointF(0, head_y + 19)
-        ])
-        p.setPen(QPen(QColor("#6E5257"), 2))
-        p.drawLine(QPointF(0, head_y + 19), QPointF(0, head_y + 25))
-        p.drawArc(QRectF(-10, head_y + 21, 10, 8), 180 * 16, 180 * 16)
-        p.drawArc(QRectF(0, head_y + 21, 10, 8), 180 * 16, 180 * 16)
-
-        p.restore()
-
-    # ================= 2. 橘色虎斑猫 =================
-    def draw_orange_tabby(self, p: QPainter):
         breathe = math.sin(self.t * 2.0) * 2.0
         bounce = math.sin(self.t * 18.0) * 4.5 * self.typing_energy
         y_off = -abs(bounce)
+        if self.is_dragged:
+            y_off -= 7
 
+        # ============ 第1层：桌后宠物身体/尾巴/背部 ============
         p.save()
-        p.translate(130, 150 + y_off)
-
-        # 尾巴（橘白条纹）
-        tail_sway = math.sin(self.t * 2.8) * 15
-        p.save()
-        p.translate(-50, 25)
-        p.rotate(-tail_sway)
-        p.setPen(QPen(QColor("#E2AE72"), 15, Qt.SolidLine, Qt.RoundCap))
-        p.drawLine(0, 0, -35, 20)
-        p.setPen(QPen(QColor("#C98B4B"), 4, Qt.SolidLine, Qt.RoundCap))
-        p.drawLine(-10, 5, -8, 16)
-        p.drawLine(-22, 12, -20, 22)
+        p.translate(0, y_off)
+        self.draw_pet_back(p, breathe)
         p.restore()
 
-        # 身体（浅奶油橘）
+        # ============ 第2层：白色桌面 + 黑色桌沿线 ============
+        self.draw_desk(p)
+
+        # ============ 第3层：鼠标垫 + 鼠标 + 透视键盘 ============
+        self.draw_mousepad_and_mouse(p)
+        self.draw_keyboard(p)
+
+        # ============ 第4层：宠物头部/项圈 + 两只伸到桌面的爪子 ============
+        p.save()
+        p.translate(0, y_off)
+        self.draw_pet_front(p, breathe)
+        p.restore()
+
+        # 打字时的小动效线条
+        if self.typing_energy > 0.35:
+            p.setPen(QPen(QColor("#FF9F1C"), 2.5, Qt.SolidLine, Qt.RoundCap))
+            kx, ky = 325, 212
+            for ang in (-2.4, -1.9, -1.4):
+                r1 = 10 + self.typing_energy * 4
+                r2 = r1 + 6
+                p.drawLine(
+                    QPointF(kx + math.cos(ang) * r1, ky + math.sin(ang) * r1),
+                    QPointF(kx + math.cos(ang) * r2, ky + math.sin(ang) * r2)
+                )
+
+    # ============================================================
+    # 桌面、鼠标垫、鼠标、键盘绘制
+    # ============================================================
+    def draw_desk(self, p: QPainter):
+        # 桌面白色主体
+        desk_path = QPainterPath()
+        desk_path.moveTo(-10, 182)
+        desk_path.lineTo(430, 205)
+        desk_path.lineTo(430, 310)
+        desk_path.lineTo(-10, 310)
+        desk_path.closeSubpath()
+
+        grad = QLinearGradient(0, 180, 0, 300)
+        grad.setColorAt(0.0, QColor("#FFFFFF"))
+        grad.setColorAt(1.0, QColor("#F1F2F5"))
+        p.setBrush(QBrush(grad))
+        p.setPen(QPen(OUTLINE, 3.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawPath(desk_path)
+
+    def draw_mousepad_and_mouse(self, p: QPainter):
+        # 鼠标垫（倾斜圆角四边形）
+        pad = QPolygonF([
+            QPointF(18, 212),
+            QPointF(155, 222),
+            QPointF(148, 282),
+            QPointF(8, 268),
+        ])
+        p.setPen(QPen(QColor("#484B52"), 2.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        pad_grad = QLinearGradient(15, 210, 150, 280)
+        pad_grad.setColorAt(0, QColor("#B8BCC3"))
+        pad_grad.setColorAt(1, QColor("#969AA2"))
+        p.setBrush(QBrush(pad_grad))
+        p.drawPolygon(pad)
+
+        # 鼠标位置随鼠标移动偏移
+        mx = 80 + self.mouse_pad_offset.x()
+        my = 245 + self.mouse_pad_offset.y()
+        click_squish = self.mouse_click_energy * 2.5
+
+        # 鼠标阴影
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#ECC38B"))
-        p.drawEllipse(QRectF(-58, -22 + breathe * 0.3, 116, 98))
-        # 肚皮浅白
-        p.setBrush(QColor("#F7E6CC"))
-        p.drawEllipse(QRectF(-38, -4, 76, 74))
+        p.setBrush(QColor(0, 0, 0, 38))
+        p.drawEllipse(QRectF(mx - 24, my + 10, 52, 16))
 
-        # 虎斑条纹
-        p.setPen(QPen(QColor("#CC8E4E"), 5, Qt.SolidLine, Qt.RoundCap))
-        p.drawArc(QRectF(-48, -12, 40, 28), 90 * 16, 90 * 16)
-        p.drawArc(QRectF(8, -12, 40, 28), 90 * 16, 90 * 16)
+        # 鼠标本体
+        p.save()
+        p.translate(mx, my)
+        p.rotate(-10)
+        m_grad = QRadialGradient(QPointF(-6, -8), 36)
+        m_grad.setColorAt(0, QColor("#FFFFFF"))
+        m_grad.setColorAt(0.7, QColor("#F0F2F6"))
+        m_grad.setColorAt(1, QColor("#D1D5DD"))
+        p.setBrush(QBrush(m_grad))
+        p.setPen(QPen(OUTLINE, 2.8))
+        p.drawRoundedRect(QRectF(-24, -17 + click_squish * 0.3, 48, 34 - click_squish * 0.5), 17, 17)
 
-        # 前爪
-        left_paw = math.sin(self.t * 22.0) * 5.5 * self.typing_energy
-        right_paw = -math.sin(self.t * 22.0) * 5.5 * self.typing_energy
+        # 鼠标中缝与滚轮
+        p.setPen(QPen(QColor("#555963"), 1.8))
+        p.drawLine(QPointF(0, -15), QPointF(0, 6))
+        p.setBrush(QColor("#7E8490"))
+        p.setPen(QPen(OUTLINE, 1.5))
+        p.drawRoundedRect(QRectF(-3, -13, 6, 10), 3, 3)
+
+        # 左右键点击反馈高亮
+        if self.mouse_click_energy > 0.1:
+            p.setBrush(QColor(90, 160, 255, int(90 * self.mouse_click_energy)))
+            p.setPen(Qt.NoPen)
+            p.drawEllipse(QRectF(-19, -14, 17, 16))
+        p.restore()
+
+    def draw_keyboard(self, p: QPainter):
+        # 键盘透视四角
+        tl = QPointF(168, 218)
+        tr = QPointF(406, 234)
+        br = QPointF(402, 288)
+        bl = QPointF(152, 268)
+
+        # 键盘底部3D厚度
+        base_shadow = QPolygonF([bl, br, QPointF(br.x(), br.y() + 6), QPointF(bl.x(), bl.y() + 6)])
+        p.setPen(QPen(OUTLINE, 2.2))
+        p.setBrush(QColor("#8D929B"))
+        p.drawPolygon(base_shadow)
+
+        # 键盘外框
+        kb_poly = QPolygonF([tl, tr, br, bl])
+        kb_grad = QLinearGradient(tl, br)
+        kb_grad.setColorAt(0, QColor("#E4E6EB"))
+        kb_grad.setColorAt(1, QColor("#C7CBD3"))
+        p.setBrush(QBrush(kb_grad))
+        p.setPen(QPen(OUTLINE, 2.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawPolygon(kb_poly)
+
+        # 绘制每排键帽
+        font = QFont("Arial", 5, QFont.Bold)
+        p.setFont(font)
+
+        row_v = [0.08, 0.27, 0.46, 0.65, 0.84]
+        for r_idx, row in enumerate(self.rows):
+            v1 = row_v[r_idx]
+            v2 = v1 + 0.15
+            n = len(row)
+            margin_u = 0.05 if r_idx < 4 else 0.08
+            total_u = 1.0 - margin_u * 2
+            gap_u = 0.008
+
+            for c_idx, label in enumerate(row):
+                if r_idx == 4 and c_idx == 2:
+                    # 空格键加宽
+                    u1 = 0.26
+                    u2 = 0.74
+                else:
+                    step = total_u / n
+                    u1 = margin_u + c_idx * step + gap_u * 0.5
+                    u2 = margin_u + (c_idx + 1) * step - gap_u * 0.5
+
+                pressed = (self.active_key == (r_idx, c_idx) and self.key_press_anim > 0.1)
+                press_y = 2.6 if pressed else 0.0
+
+                c_tl = quad_point(tl, tr, br, bl, u1, v1)
+                c_tr = quad_point(tl, tr, br, bl, u2, v1)
+                c_br = quad_point(tl, tr, br, bl, u2, v2)
+                c_bl = quad_point(tl, tr, br, bl, u1, v2)
+
+                pts = QPolygonF([
+                    QPointF(c_tl.x(), c_tl.y() + press_y),
+                    QPointF(c_tr.x(), c_tr.y() + press_y),
+                    QPointF(c_br.x(), c_br.y() + press_y),
+                    QPointF(c_bl.x(), c_bl.y() + press_y),
+                ])
+
+                if pressed:
+                    p.setBrush(QColor("#FFD166"))
+                    p.setPen(QPen(QColor("#9A5B00"), 1.4))
+                else:
+                    p.setBrush(QColor("#FAFBFD"))
+                    p.setPen(QPen(QColor("#4D5159"), 1.3))
+
+                p.drawPolygon(pts)
+
+                # 键帽字母
+                if len(label) <= 3:
+                    center = quad_point(tl, tr, br, bl, (u1 + u2) * 0.5, (v1 + v2) * 0.52)
+                    p.setPen(QColor("#2B2E34"))
+                    f_size = 6 if len(label) == 1 else 4
+                    p.setFont(QFont("Arial", f_size, QFont.Bold))
+                    rect = QRectF(center.x() - 10, center.y() - 5 + press_y, 20, 10)
+                    p.drawText(rect, Qt.AlignCenter, label)
+
+    # ============================================================
+    # 4套皮肤：桌后身体/尾巴/背部
+    # ============================================================
+    def draw_pet_back(self, p: QPainter, breathe: float):
+        cx, cy = 258, 128
+        tail_wag = math.sin(self.t * 2.6) * 14
+
+        if self.skin == 0:
+            # 英短：圆胖灰白身体 + 灰尾白尖
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(0, 0, 0, 28))
+            p.drawEllipse(QRectF(cx - 68, cy - 25, 150, 115))
+            # 尾巴
+            p.save()
+            p.translate(345, 155)
+            p.rotate(tail_wag)
+            p.setPen(QPen(OUTLINE, 13, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(0, 0, 32, -12)
+            p.setPen(QPen(QColor("#7F838A"), 8, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(0, 0, 30, -11)
+            p.setPen(QPen(QColor("#FAF9F6"), 7, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(24, -9, 31, -12)
+            p.restore()
+
+            # 圆润身体
+            body = QLinearGradient(cx, cy - 30, cx, cy + 80)
+            body.setColorAt(0, QColor("#8A8E95"))
+            body.setColorAt(1, QColor("#767A82"))
+            p.setBrush(QBrush(body))
+            p.setPen(QPen(OUTLINE, 3.2))
+            p.drawEllipse(QRectF(cx - 58, cy - 28 + breathe * 0.25, 132, 112))
+            # 白肚皮侧
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor("#FAF9F6"))
+            p.drawEllipse(QRectF(cx - 30, cy + 12, 96, 76))
+
+        elif self.skin == 1:
+            # 橘虎斑身体 + 条纹尾巴
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(0, 0, 0, 24))
+            p.drawEllipse(QRectF(cx - 60, cy - 22, 140, 108))
+
+            p.save()
+            p.translate(338, 158)
+            p.rotate(tail_wag)
+            p.setPen(QPen(OUTLINE, 12, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(0, 0, 36, -14)
+            p.setPen(QPen(QColor("#E2AE70"), 7.5, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(0, 0, 34, -13)
+            p.setPen(QPen(QColor("#C68642"), 3, Qt.SolidLine, Qt.RoundCap))
+            for pos in (10, 20, 28):
+                p.drawLine(pos, -pos * 0.38, pos + 2, -pos * 0.38 + 6)
+            p.restore()
+
+            body = QLinearGradient(cx, cy - 30, cx, cy + 80)
+            body.setColorAt(0, QColor("#F0C994"))
+            body.setColorAt(1, QColor("#DDA96A"))
+            p.setBrush(QBrush(body))
+            p.setPen(QPen(OUTLINE, 3.2))
+            p.drawEllipse(QRectF(cx - 54, cy - 24 + breathe * 0.25, 126, 108))
+            # 背部虎斑
+            p.setPen(QPen(QColor("#C68642"), 6, Qt.SolidLine, Qt.RoundCap))
+            p.drawArc(QRectF(cx + 6, cy - 8, 58, 36), 20 * 16, 110 * 16)
+            p.drawArc(QRectF(cx + 10, cy + 14, 54, 34), 20 * 16, 110 * 16)
+
+        elif self.skin == 2:
+            # 边牧：黑背白胸蓬松毛 + 蓝围兜
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(0, 0, 0, 24))
+            p.drawEllipse(QRectF(cx - 60, cy - 22, 145, 110))
+
+            # 黑白蓬松尾巴
+            p.save()
+            p.translate(340, 158)
+            p.rotate(tail_wag * 0.8)
+            p.setPen(QPen(OUTLINE, 14, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(0, 0, 30, -8)
+            p.setPen(QPen(QColor("#25272C"), 9, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(0, 0, 28, -8)
+            p.setPen(QPen(QColor("#FAF9F7"), 8, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(23, -6, 29, -8)
+            p.restore()
+
+            p.setBrush(QColor("#27292E"))
+            p.setPen(QPen(OUTLINE, 3.2))
+            p.drawEllipse(QRectF(cx - 54, cy - 24 + breathe * 0.25, 128, 108))
+            # 白胸毛
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor("#FAF9F7"))
+            p.drawEllipse(QRectF(cx - 42, cy + 6, 98, 82))
+            # 蓝围兜
+            bib = QPainterPath()
+            bib.moveTo(cx - 24, cy + 28)
+            bib.lineTo(cx + 36, cy + 28)
+            bib.lineTo(cx + 20, cy + 82)
+            bib.lineTo(cx - 8, cy + 82)
+            bib.closeSubpath()
+            p.setBrush(QColor("#2A55B5"))
+            p.setPen(QPen(OUTLINE, 2.5))
+            p.drawPath(bib)
+
+        else:
+            # 布偶：超大蓬松分层灰白尾巴 + 毛绒身体
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(0, 0, 0, 22))
+            p.drawEllipse(QRectF(cx - 62, cy - 24, 150, 112))
+
+            # 巨大羽毛尾
+            p.save()
+            p.translate(330, 145)
+            p.rotate(tail_wag * 0.9)
+            for rx, ry, col in [
+                (42, 28, "#858891"),
+                (36, 22, "#A8ACB4"),
+                (28, 16, "#CFD2D8"),
+            ]:
+                p.setBrush(QColor(col))
+                p.setPen(QPen(OUTLINE, 2.4))
+                p.drawEllipse(QRectF(-10, -10, rx, ry))
+            p.restore()
+
+            body = QLinearGradient(cx, cy - 30, cx, cy + 80)
+            body.setColorAt(0, QColor("#9EA1A9"))
+            body.setColorAt(1, QColor("#888C95"))
+            p.setBrush(QBrush(body))
+            p.setPen(QPen(OUTLINE, 3.2))
+            p.drawEllipse(QRectF(cx - 56, cy - 26 + breathe * 0.25, 130, 112))
+            # 蓬松大白胸毛
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor("#FCFBF9"))
+            p.drawEllipse(QRectF(cx - 42, cy - 4, 104, 86))
+
+    # ============================================================
+    # 4套皮肤：头部 + 五官 + 项圈 + 搭在鼠标/键盘上的双爪
+    # ============================================================
+    def draw_pet_front(self, p: QPainter, breathe: float):
+        # 桌面上的双爪坐标
+        mouse_x = 80 + self.mouse_pad_offset.x()
+        mouse_y = 243 + self.mouse_pad_offset.y()
+
+        tap_phase = math.sin(self.t * 20.0)
+        right_paw_y = 226 - max(0.0, tap_phase) * 11.0 * self.typing_energy
+        right_paw_rot = math.sin(self.t * 10.0) * 8.0 * self.typing_energy
+
+        # 左臂（搭在鼠标上）
+        left_arm = QPainterPath()
+        left_arm.moveTo(175, 168 + breathe * 0.3)
+        left_arm.cubicTo(145, 185, 118, 212, mouse_x - 4, mouse_y - 4)
+
+        # 右臂（伸向键盘）
+        right_arm = QPainterPath()
+        right_arm.moveTo(292, 168 + breathe * 0.3)
+        right_arm.cubicTo(315, 188, 326, 208, 328, right_paw_y + 6)
+
+        if self.skin == 0:
+            arm_col = QColor("#FAF9F6")
+            arm_outline = 15.0
+        elif self.skin == 1:
+            arm_col = QColor("#F5DFC1")
+            arm_outline = 15.0
+        elif self.skin == 2:
+            arm_col = QColor("#FAF9F7")
+            arm_outline = 15.5
+        else:
+            arm_col = QColor("#FCFBF9")
+            arm_outline = 16.0
+
+        # 画左右手臂粗描边+肉色
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(OUTLINE, arm_outline + 5.2, Qt.SolidLine, Qt.RoundCap))
+        p.drawPath(left_arm)
+        p.drawPath(right_arm)
+
+        p.setPen(QPen(arm_col, arm_outline, Qt.SolidLine, Qt.RoundCap))
+        p.drawPath(left_arm)
+        p.drawPath(right_arm)
+
+        # 左手爪（搭在鼠标上）
+        p.save()
+        p.translate(mouse_x - 2, mouse_y - 2)
+        p.rotate(-12)
+        p.setBrush(arm_col)
+        p.setPen(QPen(OUTLINE, 3.0))
+        p.drawEllipse(QRectF(-15, -12, 32, 25))
+        # 爪缝
+        p.setPen(QPen(OUTLINE, 2.0, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(QPointF(-4, -2), QPointF(-4, 10))
+        p.drawLine(QPointF(4, -2), QPointF(4, 10))
+        # 小肉垫
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#F5DEC0"))
-        p.drawEllipse(QRectF(-38, 52 + left_paw, 30, 22))
-        p.drawEllipse(QRectF(8, 52 + right_paw, 30, 22))
+        p.setBrush(QColor("#FFA5B4"))
+        p.drawEllipse(QRectF(-2, 2, 6, 5))
+        p.restore()
 
-        # 头
-        head_y = -55 + breathe * 0.5
-        p.setBrush(QColor("#ECC38B"))
-        p.drawEllipse(QRectF(-52, head_y - 40, 104, 86))
-        # 嘴周白毛
-        p.setBrush(QColor("#FAF2E4"))
-        p.drawEllipse(QRectF(-30, head_y + 4, 60, 36))
+        # 右手爪（敲键盘，抬起露粉色肉垫）
+        p.save()
+        p.translate(328, right_paw_y + 12)
+        p.rotate(right_paw_rot)
 
+        p.setBrush(arm_col)
+        p.setPen(QPen(OUTLINE, 3.0))
+        p.drawEllipse(QRectF(-17, -18, 34, 36))
+
+        # 粉色大肉垫 + 3个小趾垫
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#FF8FA3"))
+        p.drawEllipse(QRectF(-8, -3, 16, 13))
+        p.drawEllipse(QRectF(-12, -13, 7, 8))
+        p.drawEllipse(QRectF(-3.5, -16, 7, 8))
+        p.drawEllipse(QRectF(5, -13, 7, 8))
+        p.restore()
+
+        # ============ 宠物头部 ============
+        hx = 232
+        hy = 128 + breathe * 0.35 - abs(math.sin(self.t * 18.0)) * 2.5 * self.typing_energy
+
+        if self.skin == 0:
+            self.draw_head_british(p, hx, hy)
+        elif self.skin == 1:
+            self.draw_head_orange(p, hx, hy)
+        elif self.skin == 2:
+            self.draw_head_collie(p, hx, hy)
+        else:
+            self.draw_head_ragdoll(p, hx, hy)
+
+    # ---------------- 头部 0：灰白英短 ----------------
+    def draw_head_british(self, p: QPainter, hx: float, hy: float):
+        # 耳朵（立耳）
+        p.setBrush(QColor("#80848B"))
+        p.setPen(QPen(OUTLINE, 3.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawPolygon(QPolygonF([
+            QPointF(hx - 46, hy - 26), QPointF(hx - 58, hy - 64), QPointF(hx - 20, hy - 44)
+        ]))
+        p.drawPolygon(QPolygonF([
+            QPointF(hx + 46, hy - 26), QPointF(hx + 58, hy - 64), QPointF(hx + 20, hy - 44)
+        ]))
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#E2AEB4"))
+        p.drawPolygon(QPolygonF([
+            QPointF(hx - 44, hy - 31), QPointF(hx - 51, hy - 54), QPointF(hx - 27, hy - 40)
+        ]))
+        p.drawPolygon(QPolygonF([
+            QPointF(hx + 44, hy - 31), QPointF(hx + 51, hy - 54), QPointF(hx + 27, hy - 40)
+        ]))
+
+        # 圆脸灰底
+        grad = QRadialGradient(QPointF(hx - 12, hy - 18), 85)
+        grad.setColorAt(0, QColor("#999DA4"))
+        grad.setColorAt(1, QColor("#7B7F87"))
+        p.setBrush(QBrush(grad))
+        p.setPen(QPen(OUTLINE, 3.4))
+        p.drawEllipse(QRectF(hx - 58, hy - 46, 116, 96))
+
+        # 白色嘴套/脸颊/鼻梁
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#FAF9F6"))
+        p.drawEllipse(QRectF(hx - 38, hy - 2, 76, 46))
+        p.drawEllipse(QRectF(hx - 13, hy - 10, 26, 28))
+
+        # 项圈 + 黄色针织绒球
+        p.setPen(QPen(OUTLINE, 6.5))
+        p.drawArc(QRectF(hx - 38, hy + 32, 76, 30), 205 * 16, 130 * 16)
+        p.setPen(QPen(QColor("#A2B5C4"), 3.5))
+        p.drawArc(QRectF(hx - 38, hy + 32, 76, 30), 205 * 16, 130 * 16)
+
+        # 黄色绒球（带纹理）
+        p.setPen(QPen(OUTLINE, 2.8))
+        ball_g = QRadialGradient(QPointF(hx - 3, hy + 51), 15)
+        ball_g.setColorAt(0, QColor("#FFE57A"))
+        ball_g.setColorAt(1, QColor("#F5A623"))
+        p.setBrush(QBrush(ball_g))
+        p.drawEllipse(QPointF(hx, hy + 53), 14, 14)
+        p.setPen(QPen(QColor("#D98200"), 1.5))
+        for dx, dy in [(-4, -3), (4, -2), (0, 4), (-5, 4), (5, 4)]:
+            p.drawPoint(QPointF(hx + dx, hy + 53 + dy))
+
+        # 铜黄大圆眼
+        self.draw_eyes(p, hx, hy - 8, -21, 21, 14.5, 15.5, QColor("#F5C12F"), QColor("#1D1D1F"))
+
+        # 粉鼻子 + w嘴 + 腮红
+        self.draw_cheeks_and_mouth(p, hx, hy, QColor("#E08A95"), QColor("#6B4F54"))
+
+    # ---------------- 头部 1：橘色虎斑 ----------------
+    def draw_head_orange(self, p: QPainter, hx: float, hy: float):
         # 耳朵
-        p.setBrush(QColor("#E2AE72"))
-        p.drawPolygon([QPointF(-42, head_y - 22), QPointF(-52, head_y - 54), QPointF(-20, head_y - 34)])
-        p.drawPolygon([QPointF(42, head_y - 22), QPointF(52, head_y - 54), QPointF(20, head_y - 34)])
-        p.setBrush(QColor("#F0B6B8"))
-        p.drawPolygon([QPointF(-40, head_y - 26), QPointF(-46, head_y - 46), QPointF(-26, head_y - 34)])
-        p.drawPolygon([QPointF(40, head_y - 26), QPointF(46, head_y - 46), QPointF(26, head_y - 34)])
-
-        # 额头M纹虎斑
-        p.setPen(QPen(QColor("#C98846"), 4, Qt.SolidLine, Qt.RoundCap))
-        p.drawLine(QPointF(-12, head_y - 30), QPointF(-12, head_y - 16))
-        p.drawLine(QPointF(0, head_y - 32), QPointF(0, head_y - 18))
-        p.drawLine(QPointF(12, head_y - 30), QPointF(12, head_y - 16))
-
-        # 眼睛
-        eye_y = head_y - 6
-        blink = (math.sin(self.t * 1.9 + 1.0) > 0.96)
-        for ex in (-20, 20):
-            if blink:
-                p.setPen(QPen(QColor("#4B3520"), 3))
-                p.drawLine(QPointF(ex - 11, eye_y), QPointF(ex + 11, eye_y))
-            else:
-                p.setPen(QPen(QColor("#5C4228"), 2.5))
-                p.setBrush(QColor("#D9B36C"))
-                p.drawEllipse(QPointF(ex, eye_y), 12, 13)
-                px = ex + self.look_dir.x() * 3.5
-                py = eye_y + self.look_dir.y() * 3.5
-                p.setPen(Qt.NoPen)
-                p.setBrush(QColor("#1C1A17"))
-                p.drawEllipse(QPointF(px, py), 7, 8)
-                p.setBrush(QColor("#FFFFFF"))
-                p.drawEllipse(QPointF(px - 2.5, py - 2.5), 2.2, 2.2)
-
-        # 鼻子
+        p.setBrush(QColor("#E5B374"))
+        p.setPen(QPen(OUTLINE, 3.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawPolygon(QPolygonF([
+            QPointF(hx - 44, hy - 24), QPointF(hx - 54, hy - 60), QPointF(hx - 18, hy - 42)
+        ]))
+        p.drawPolygon(QPolygonF([
+            QPointF(hx + 44, hy - 24), QPointF(hx + 54, hy - 60), QPointF(hx + 18, hy - 42)
+        ]))
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#E5969B"))
-        p.drawPolygon([QPointF(-5, head_y + 13), QPointF(5, head_y + 13), QPointF(0, head_y + 19)])
-        p.setPen(QPen(QColor("#7A5B4B"), 2))
-        p.drawArc(QRectF(-9, head_y + 20, 9, 7), 180 * 16, 180 * 16)
-        p.drawArc(QRectF(0, head_y + 20, 9, 7), 180 * 16, 180 * 16)
+        p.setBrush(QColor("#F1B6B8"))
+        p.drawPolygon(QPolygonF([
+            QPointF(hx - 42, hy - 29), QPointF(hx - 47, hy - 50), QPointF(hx - 25, hy - 38)
+        ]))
+        p.drawPolygon(QPolygonF([
+            QPointF(hx + 42, hy - 29), QPointF(hx + 47, hy - 50), QPointF(hx + 25, hy - 38)
+        ]))
 
-        p.restore()
+        # 脸
+        grad = QRadialGradient(QPointF(hx, hy - 15), 80)
+        grad.setColorAt(0, QColor("#F2CE9B"))
+        grad.setColorAt(1, QColor("#E2AE6E"))
+        p.setBrush(QBrush(grad))
+        p.setPen(QPen(OUTLINE, 3.4))
+        p.drawEllipse(QRectF(hx - 54, hy - 44, 108, 92))
 
-    # ================= 3. 黑白边牧犬（蓝围兜+吐舌） =================
-    def draw_border_collie(self, p: QPainter):
-        breathe = math.sin(self.t * 2.4) * 2.0
-        bounce = math.sin(self.t * 18.0) * 5.0 * self.typing_energy
-        y_off = -abs(bounce)
-
-        p.save()
-        p.translate(130, 152 + y_off)
-
-        # 蓬松白胸毛身体
+        # 白嘴套
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#26282C"))
-        p.drawEllipse(QRectF(-58, -20 + breathe * 0.3, 116, 98))
-        # 白胸围兜
-        p.setBrush(QColor("#F9F9F7"))
-        p.drawEllipse(QRectF(-42, -14, 84, 88))
+        p.setBrush(QColor("#FBF3E6"))
+        p.drawEllipse(QRectF(hx - 32, hy + 2, 64, 40))
 
-        # 蓝色围兜/三角巾
-        p.setBrush(QColor("#2B56B5"))
-        bib = QPainterPath()
-        bib.moveTo(-34, 8)
-        bib.lineTo(34, 8)
-        bib.lineTo(12, 64)
-        bib.lineTo(-12, 64)
-        bib.closeSubpath()
-        p.drawPath(bib)
+        # 虎斑额纹 M + 脸颊纹
+        p.setPen(QPen(QColor("#C88542"), 4.2, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(QPointF(hx - 12, hy - 36), QPointF(hx - 12, hy - 22))
+        p.drawLine(QPointF(hx, hy - 38), QPointF(hx, hy - 23))
+        p.drawLine(QPointF(hx + 12, hy - 36), QPointF(hx + 12, hy - 22))
+        p.drawLine(QPointF(hx - 48, hy - 4), QPointF(hx - 34, hy - 1))
+        p.drawLine(QPointF(hx + 48, hy - 4), QPointF(hx + 34, hy - 1))
 
-        # 前爪
-        left_paw = math.sin(self.t * 22.0) * 5.5 * self.typing_energy
-        right_paw = -math.sin(self.t * 22.0) * 5.5 * self.typing_energy
-        p.setBrush(QColor("#F9F9F7"))
-        p.drawEllipse(QRectF(-40, 54 + left_paw, 32, 22))
-        p.drawEllipse(QRectF(8, 54 + right_paw, 32, 22))
+        # 金棕眼
+        self.draw_eyes(p, hx, hy - 7, -20, 20, 13.5, 14.5, QColor("#D6A54F"), QColor("#1B1815"))
+        self.draw_cheeks_and_mouth(p, hx, hy, QColor("#E6989E"), QColor("#735444"))
 
-        # 头（黑色底）
-        head_y = -58 + breathe * 0.5
-        p.setBrush(QColor("#26282C"))
-        p.drawEllipse(QRectF(-52, head_y - 40, 104, 86))
+    # ---------------- 头部 2：黑白边牧 ----------------
+    def draw_head_collie(self, p: QPainter, hx: float, hy: float):
+        # 半垂黑耳+棕斑
+        p.setBrush(QColor("#25262B"))
+        p.setPen(QPen(OUTLINE, 3.2))
+        p.drawEllipse(QRectF(hx - 68, hy - 44, 32, 42))
+        p.drawEllipse(QRectF(hx + 36, hy - 44, 32, 42))
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#6B412A"))
+        p.drawEllipse(QRectF(hx - 62, hy - 26, 18, 22))
+        p.drawEllipse(QRectF(hx + 44, hy - 26, 18, 22))
 
-        # 白色鼻梁中线 + 白嘴套
-        p.setBrush(QColor("#F9F9F7"))
-        p.drawEllipse(QRectF(-28, head_y + 2, 56, 38))
+        # 黑头底
+        p.setBrush(QColor("#25262B"))
+        p.setPen(QPen(OUTLINE, 3.4))
+        p.drawEllipse(QRectF(hx - 54, hy - 44, 108, 92))
+
+        # 白嘴套 + 白鼻梁条
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#FAF9F7"))
+        p.drawEllipse(QRectF(hx - 30, hy + 1, 60, 42))
         stripe = QPainterPath()
-        stripe.moveTo(-7, head_y - 40)
-        stripe.lineTo(7, head_y - 40)
-        stripe.lineTo(5, head_y + 6)
-        stripe.lineTo(-5, head_y + 6)
+        stripe.moveTo(hx - 7, hy - 43)
+        stripe.lineTo(hx + 7, hy - 43)
+        stripe.lineTo(hx + 5, hy + 4)
+        stripe.lineTo(hx - 5, hy + 4)
         stripe.closeSubpath()
         p.drawPath(stripe)
 
-        # 半垂耳朵（黑带棕）
-        p.setBrush(QColor("#242529"))
-        p.drawEllipse(QRectF(-64, head_y - 34, 28, 36))
-        p.drawEllipse(QRectF(36, head_y - 34, 28, 36))
-        p.setBrush(QColor("#5C3B28"))
-        p.drawEllipse(QRectF(-60, head_y - 22, 16, 20))
-        p.drawEllipse(QRectF(44, head_y - 22, 16, 20))
+        # 蓝围兜前领口
+        p.setBrush(QColor("#2B56B5"))
+        p.setPen(QPen(OUTLINE, 2.6))
+        p.drawRoundedRect(QRectF(hx - 24, hy + 36, 48, 20), 8, 8)
 
-        # 琥珀棕眼睛
-        eye_y = head_y - 8
-        blink = (math.sin(self.t * 2.0) > 0.96)
-        for ex in (-20, 20):
-            if blink:
-                p.setPen(QPen(QColor("#111111"), 3))
-                p.drawLine(QPointF(ex - 9, eye_y), QPointF(ex + 9, eye_y))
-            else:
-                p.setPen(Qt.NoPen)
-                p.setBrush(QColor("#6E4220"))
-                p.drawEllipse(QPointF(ex, eye_y), 9, 9)
-                px = ex + self.look_dir.x() * 3
-                py = eye_y + self.look_dir.y() * 3
-                p.setBrush(QColor("#150F0A"))
-                p.drawEllipse(QPointF(px, py), 5, 5)
-                p.setBrush(QColor("#FFFFFF"))
-                p.drawEllipse(QPointF(px - 2, py - 2), 2, 2)
+        # 琥珀棕眼
+        self.draw_eyes(p, hx, hy - 8, -20, 20, 11.5, 12.5, QColor("#7A4824"), QColor("#160E08"), vertical=False)
 
         # 黑鼻头
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#1A1A1D"))
-        p.drawEllipse(QRectF(-9, head_y + 8, 18, 14))
+        p.setPen(QPen(OUTLINE, 2.4))
+        p.setBrush(QColor("#1B1B1E"))
+        p.drawEllipse(QRectF(hx - 8.5, hy + 8, 17, 13))
 
         # 开心吐粉舌头
-        tongue_bob = math.sin(self.t * 6.0) * 2.0
-        p.setBrush(QColor("#EC8291"))
-        p.drawRoundedRect(QRectF(-9, head_y + 18 + tongue_bob * 0.3, 18, 26 + tongue_bob), 9, 9)
-        p.setPen(QPen(QColor("#C96372"), 1.5))
-        p.drawLine(QPointF(0, head_y + 22), QPointF(0, head_y + 36))
+        tongue_bob = math.sin(self.t * 6.0) * 1.5
+        p.setBrush(QColor("#EE8594"))
+        p.setPen(QPen(OUTLINE, 2.4))
+        p.drawRoundedRect(QRectF(hx - 8.5, hy + 17 + tongue_bob * 0.3, 17, 24 + tongue_bob), 8.5, 8.5)
+        p.setPen(QPen(QColor("#C45B6C"), 1.6, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(QPointF(hx, hy + 21), QPointF(hx, hy + 34))
 
-        p.restore()
-
-    # ================= 4. 灰白长毛布偶猫 =================
-    def draw_ragdoll(self, p: QPainter):
-        breathe = math.sin(self.t * 2.0) * 2.2
-        bounce = math.sin(self.t * 18.0) * 4.5 * self.typing_energy
-        y_off = -abs(bounce)
-
-        p.save()
-        p.translate(130, 150 + y_off)
-
-        # 超大蓬松灰尾巴
-        tail_wag = math.sin(self.t * 2.6) * 14
-        p.save()
-        p.translate(45, 20)
-        p.rotate(tail_wag)
-        for r, col in [(30, "#9A9DA4"), (24, "#B4B7BE"), (16, "#D0D2D6")]:
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor(col))
-            p.drawEllipse(QRectF(-10, -r * 1.3, r * 2.2, r * 1.8))
-        p.restore()
-
-        # 蓬松身体（灰白长毛）
+    # ---------------- 头部 3：灰白长毛布偶 ----------------
+    def draw_head_ragdoll(self, p: QPainter, hx: float, hy: float):
+        # 耳朵（灰褐）
+        p.setBrush(QColor("#7C7F88"))
+        p.setPen(QPen(OUTLINE, 3.2))
+        p.drawPolygon(QPolygonF([
+            QPointF(hx - 42, hy - 24), QPointF(hx - 50, hy - 58), QPointF(hx - 18, hy - 40)
+        ]))
+        p.drawPolygon(QPolygonF([
+            QPointF(hx + 42, hy - 24), QPointF(hx + 50, hy - 58), QPointF(hx + 18, hy - 40)
+        ]))
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#9D9FA6"))
-        p.drawEllipse(QRectF(-62, -24 + breathe * 0.3, 124, 104))
-        # 白色大围脖胸毛
+        p.setBrush(QColor("#E0B6BC"))
+        p.drawPolygon(QPolygonF([
+            QPointF(hx - 40, hy - 28), QPointF(hx - 45, hy - 50), QPointF(hx - 24, hy - 37)
+        ]))
+        p.drawPolygon(QPolygonF([
+            QPointF(hx + 40, hy - 28), QPointF(hx + 45, hy - 50), QPointF(hx + 24, hy - 37)
+        ]))
+
+        # 白脸底
         p.setBrush(QColor("#FCFBF9"))
-        p.drawEllipse(QRectF(-52, -20, 104, 80))
-        p.drawEllipse(QRectF(-42, 20, 84, 54))
+        p.setPen(QPen(OUTLINE, 3.4))
+        p.drawEllipse(QRectF(hx - 54, hy - 44, 108, 92))
 
-        # 前爪
-        left_paw = math.sin(self.t * 22.0) * 5.0 * self.typing_energy
-        right_paw = -math.sin(self.t * 22.0) * 5.0 * self.typing_energy
-        p.setBrush(QColor("#FFFFFF"))
-        p.drawRoundedRect(QRectF(-36, 54 + left_paw, 26, 22), 10, 10)
-        p.drawRoundedRect(QRectF(10, 54 + right_paw, 26, 22), 10, 10)
+        # 灰面罩
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#898D96"))
+        p.drawEllipse(QRectF(hx - 50, hy - 36, 42, 38))
+        p.drawEllipse(QRectF(hx + 8, hy - 36, 42, 38))
 
-        # 头
-        head_y = -56 + breathe * 0.5
-        p.setBrush(QColor("#FCFBF9"))
-        p.drawEllipse(QRectF(-52, head_y - 40, 104, 86))
-
-        # 双色灰面罩 + 倒V白脸
-        p.setBrush(QColor("#8B8E96"))
-        p.drawEllipse(QRectF(-50, head_y - 34, 42, 38))
-        p.drawEllipse(QRectF(8, head_y - 34, 42, 38))
         # 白色倒V鼻梁
         p.setBrush(QColor("#FCFBF9"))
         v_path = QPainterPath()
-        v_path.moveTo(0, head_y - 34)
-        v_path.lineTo(24, head_y - 8)
-        v_path.lineTo(10, head_y + 28)
-        v_path.lineTo(-10, head_y + 28)
-        v_path.lineTo(-24, head_y - 8)
+        v_path.moveTo(hx, hy - 38)
+        v_path.lineTo(hx + 23, hy - 8)
+        v_path.lineTo(hx + 10, hy + 26)
+        v_path.lineTo(hx - 10, hy + 26)
+        v_path.lineTo(hx - 23, hy - 8)
         v_path.closeSubpath()
         p.drawPath(v_path)
 
-        # 耳朵
-        p.setBrush(QColor("#7A7D85"))
-        p.drawPolygon([QPointF(-40, head_y - 24), QPointF(-48, head_y - 54), QPointF(-18, head_y - 34)])
-        p.drawPolygon([QPointF(40, head_y - 24), QPointF(48, head_y - 54), QPointF(18, head_y - 34)])
-        p.setBrush(QColor("#D9B4B9"))
-        p.drawPolygon([QPointF(-38, head_y - 28), QPointF(-43, head_y - 46), QPointF(-24, head_y - 34)])
-        p.drawPolygon([QPointF(38, head_y - 28), QPointF(43, head_y - 46), QPointF(24, head_y - 34)])
+        # 宝石蓝眼
+        self.draw_eyes(p, hx, hy - 8, -20, 20, 12.5, 13.5, QColor("#558ED9"), QColor("#152238"))
+        self.draw_cheeks_and_mouth(p, hx, hy, QColor("#E5A1AA"), QColor("#7C686B"))
 
-        # 蓝眼睛
-        eye_y = head_y - 4
-        blink = (math.sin(self.t * 1.8 + 2.0) > 0.96)
-        for ex in (-20, 20):
+    # ============================================================
+    # 通用五官辅助
+    # ============================================================
+    def draw_eyes(self, p: QPainter, hx: float, hy: float, ex1: float, ex2: float,
+                  rx: float, ry: float, iris_col: QColor, pupil_col: QColor, vertical=True):
+        blink = (math.sin(self.t * 1.45) > 0.975)
+        for ex in (hx + ex1, hx + ex2):
             if blink:
-                p.setPen(QPen(QColor("#4A4D55"), 3))
-                p.drawLine(QPointF(ex - 10, eye_y), QPointF(ex + 10, eye_y))
+                p.setPen(QPen(OUTLINE, 3.2, Qt.SolidLine, Qt.RoundCap))
+                p.drawArc(QRectF(ex - rx * 0.8, hy - 4, rx * 1.6, 10), 200 * 16, 140 * 16)
             else:
+                # 眼白微底
+                p.setPen(QPen(OUTLINE, 2.6))
+                p.setBrush(QBrush(iris_col))
+                p.drawEllipse(QPointF(ex, hy), rx, ry)
+                # 瞳孔看向鼠标
+                px = ex + self.look_dir.x() * 4.2
+                py = hy + self.look_dir.y() * 4.2
                 p.setPen(Qt.NoPen)
-                p.setBrush(QColor("#5D92D9"))
-                p.drawEllipse(QPointF(ex, eye_y), 11, 12)
-                px = ex + self.look_dir.x() * 3.5
-                py = eye_y + self.look_dir.y() * 3.5
-                p.setBrush(QColor("#162130"))
-                p.drawEllipse(QPointF(px, py), 5.5, 6.5)
+                p.setBrush(pupil_col)
+                if vertical:
+                    p.drawEllipse(QPointF(px, py), rx * 0.48, ry * 0.62)
+                else:
+                    p.drawEllipse(QPointF(px, py), rx * 0.55, ry * 0.55)
+                # 高光
                 p.setBrush(QColor("#FFFFFF"))
-                p.drawEllipse(QPointF(px - 2, py - 2), 2.2, 2.2)
+                p.drawEllipse(QPointF(px - rx * 0.26, py - ry * 0.28), 3.0, 3.0)
+                p.drawEllipse(QPointF(px + rx * 0.22, py + ry * 0.18), 1.5, 1.5)
 
-        # 粉鼻子
+    def draw_cheeks_and_mouth(self, p: QPainter, hx: float, hy: float,
+                              nose_col: QColor, mouth_col: QColor):
+        # 腮红
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#E3A0A8"))
-        p.drawPolygon([QPointF(-5, head_y + 13), QPointF(5, head_y + 13), QPointF(0, head_y + 19)])
-        p.setPen(QPen(QColor("#7D696C"), 2))
-        p.drawArc(QRectF(-9, head_y + 20, 9, 7), 180 * 16, 180 * 16)
-        p.drawArc(QRectF(0, head_y + 20, 9, 7), 180 * 16, 180 * 16)
+        p.setBrush(QColor(247, 165, 175, 85))
+        p.drawEllipse(QRectF(hx - 42, hy + 2, 16, 10))
+        p.drawEllipse(QRectF(hx + 26, hy + 2, 16, 10))
 
-        p.restore()
+        # 粉鼻头
+        p.setPen(QPen(OUTLINE, 2.0))
+        p.setBrush(nose_col)
+        p.drawPolygon(QPolygonF([
+            QPointF(hx - 6, hy + 10), QPointF(hx + 6, hy + 10), QPointF(hx, hy + 17)
+        ]))
 
-    # ================= 鼠标交互 & 右键菜单 =================
+        # w猫嘴
+        p.setPen(QPen(mouth_col, 2.5, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(QPointF(hx, hy + 17), QPointF(hx, hy + 22))
+        p.drawArc(QRectF(hx - 11, hy + 18, 11, 9), 180 * 16, 180 * 16)
+        p.drawArc(QRectF(hx, hy + 18, 11, 9), 180 * 16, 180 * 16)
+
+        # 胡须
+        p.setPen(QPen(OUTLINE, 1.8, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(QPointF(hx - 34, hy + 12), QPointF(hx - 58, hy + 8))
+        p.drawLine(QPointF(hx - 34, hy + 18), QPointF(hx - 58, hy + 20))
+        p.drawLine(QPointF(hx + 34, hy + 12), QPointF(hx + 58, hy + 8))
+        p.drawLine(QPointF(hx + 34, hy + 18), QPointF(hx + 58, hy + 20))
+
+    # ============================================================
+    # 拖拽与右键菜单
+    # ============================================================
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             self.is_dragged = True
@@ -537,21 +848,16 @@ class DesktopPet(QWidget):
     def show_menu(self, pos: QPoint):
         menu = QMenu(self)
         menu.setStyleSheet("""
-            QMenu { background: #FFFDF9; border: 1px solid #D8D2C7; border-radius: 8px; padding: 6px; color: #333; }
+            QMenu { background: #FFFDF9; border: 1px solid #D8D2C7; border-radius: 8px; padding: 6px; color: #2B2B2B; }
             QMenu::item { padding: 6px 18px; border-radius: 5px; }
-            QMenu::item:selected { background: #FFE7A8; }
+            QMenu::item:selected { background: #FFE29A; }
         """)
 
-        skin_menu = menu.addMenu("🎨 切换皮肤")
-        s1 = skin_menu.addAction("1. 灰白英短猫（黄绒球）")
-        s2 = skin_menu.addAction("2. 橘色虎斑猫")
-        s3 = skin_menu.addAction("3. 黑白边牧犬（蓝围兜）")
-        s4 = skin_menu.addAction("4. 灰白长毛布偶猫")
-
-        s1.triggered.connect(lambda: self.set_skin(0))
-        s2.triggered.connect(lambda: self.set_skin(1))
-        s3.triggered.connect(lambda: self.set_skin(2))
-        s4.triggered.connect(lambda: self.set_skin(3))
+        skin_menu = menu.addMenu("🎨 切换动物皮肤")
+        skin_menu.addAction("1. 灰白英短（黄绒球项圈）").triggered.connect(lambda: self.set_skin(0))
+        skin_menu.addAction("2. 橘色虎斑猫").triggered.connect(lambda: self.set_skin(1))
+        skin_menu.addAction("3. 黑白边牧（蓝围兜吐舌）").triggered.connect(lambda: self.set_skin(2))
+        skin_menu.addAction("4. 灰白长毛布偶猫").triggered.connect(lambda: self.set_skin(3))
 
         menu.addSeparator()
         follow_act = menu.addAction("🧲 跟随鼠标移动（开关）")
@@ -566,16 +872,15 @@ class DesktopPet(QWidget):
 
         menu.addSeparator()
         menu.addAction("❌ 退出挂件").triggered.connect(QApplication.quit)
-
         menu.exec(pos)
 
-    def set_skin(self, idx):
+    def set_skin(self, idx: int):
         self.skin = idx
         self.update()
 
-    def set_size(self, factor):
+    def set_size(self, factor: float):
         self.scale_factor = factor
-        self.resize(int(self.base_size * factor), int(self.base_size * factor))
+        self.resize(int(self.base_w * factor), int(self.base_h * factor))
         self.update()
 
 
